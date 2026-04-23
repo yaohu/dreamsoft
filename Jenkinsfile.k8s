@@ -1,0 +1,159 @@
+pipeline {
+    agent {
+        label 'slave_10.32.202.2'
+    }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    parameters {
+        string(name: 'GIT_BRANCH', defaultValue: 'dev', description: 'Git branch to build')
+        choice(name: 'DEPLOY_ENV', choices: ['test', 'uat', 'prod'], description: 'Target Kubernetes environment')
+        choice(name: 'DEPLOY_MODE', choices: ['auto', 'manual'], description: 'auto=Jenkins executes kubectl, manual=only build and push image')
+        string(name: 'IMAGE_TAG', defaultValue: '', description: 'Optional custom image tag. Leave blank to auto-generate an immutable tag')
+        booleanParam(name: 'PROMOTE_EXISTING_IMAGE', defaultValue: false, description: 'Skip Maven and Docker build, deploy an existing tag only')
+    }
+
+    environment {
+        APP_NAME = 'hardware-service'
+        GIT_URL = 'http://10.32.202.41:9001/devops/hardware-service.git'
+        GIT_CREDENTIALS = '52e5d7ae-a1e2-433c-a7d5-29aec8ca4640'
+
+        HARBOR_REGISTRY = 'harbor.inovance.com'
+        HARBOR_PROJECT = 'devops'
+        HARBOR_CREDENTIALS = 'harbor-credentials-id'
+
+        KUBECONFIG_CREDENTIALS = 'kubeconfig-hardware-service'
+        DEPLOYMENT_NAME = 'hardware-service'
+        CONTAINER_NAME = 'hardware-service'
+        IMAGE_PULL_SECRET = 'harbor-registry-secret'
+    }
+
+    stages {
+        stage('拉取代码') {
+            steps {
+                git branch: params.GIT_BRANCH,
+                    credentialsId: env.GIT_CREDENTIALS,
+                    url: env.GIT_URL
+            }
+        }
+
+        stage('初始化发布参数') {
+            steps {
+                script {
+                    def namespaceMapping = [
+                        test: 'hardware-service-test',
+                        uat : 'hardware-service-uat',
+                        prod: 'hardware-service-prod'
+                    ]
+
+                    env.K8S_NAMESPACE = namespaceMapping[params.DEPLOY_ENV]
+                    env.SANITIZED_BRANCH = params.GIT_BRANCH.replaceAll('[^0-9A-Za-z._-]', '-')
+                    env.GIT_COMMIT_SHORT = sh(returnStdout: true, script: 'git rev-parse --short=8 HEAD').trim()
+                    env.BUILD_TS = sh(returnStdout: true, script: 'date +%Y%m%d%H%M%S').trim()
+                    env.AUTO_IMAGE_TAG = "${env.SANITIZED_BRANCH}-${env.BUILD_TS}-${env.GIT_COMMIT_SHORT}"
+                    env.RESOLVED_IMAGE_TAG = params.IMAGE_TAG?.trim() ? params.IMAGE_TAG.trim() : env.AUTO_IMAGE_TAG
+                    env.IMAGE_REPO = "${env.HARBOR_REGISTRY}/${env.HARBOR_PROJECT}/${env.APP_NAME}"
+                    env.IMAGE = "${env.IMAGE_REPO}:${env.RESOLVED_IMAGE_TAG}"
+                    env.BRANCH_LATEST_IMAGE = "${env.IMAGE_REPO}:${env.SANITIZED_BRANCH}-latest"
+
+                    if (params.PROMOTE_EXISTING_IMAGE && !params.IMAGE_TAG?.trim()) {
+                        error('PROMOTE_EXISTING_IMAGE=true 时必须填写 IMAGE_TAG，明确指定要发布的镜像版本。')
+                    }
+
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.DEPLOY_ENV} ${env.RESOLVED_IMAGE_TAG}"
+
+                    echo """
+                    APP_NAME=${env.APP_NAME}
+                    DEPLOY_ENV=${params.DEPLOY_ENV}
+                    K8S_NAMESPACE=${env.K8S_NAMESPACE}
+                    IMAGE=${env.IMAGE}
+                    BRANCH_ALIAS=${env.BRANCH_LATEST_IMAGE}
+                    PROMOTE_EXISTING_IMAGE=${params.PROMOTE_EXISTING_IMAGE}
+                    DEPLOY_MODE=${params.DEPLOY_MODE}
+                    """.stripIndent()
+                }
+            }
+        }
+
+        stage('项目构建') {
+            when {
+                expression { !params.PROMOTE_EXISTING_IMAGE }
+            }
+            steps {
+                sh label: '', script: '''
+                    set -eux
+                    mvn clean package -Dmaven.test.skip=true
+                '''
+            }
+        }
+
+        stage('构建并推送镜像') {
+            when {
+                expression { !params.PROMOTE_EXISTING_IMAGE }
+            }
+            steps {
+                withCredentials([usernamePassword(credentialsId: env.HARBOR_CREDENTIALS, usernameVariable: 'HARBOR_USERNAME', passwordVariable: 'HARBOR_PASSWORD')]) {
+                    sh label: '', script: '''
+                        set -eux
+                        echo "${HARBOR_PASSWORD}" | docker login "${HARBOR_REGISTRY}" -u "${HARBOR_USERNAME}" --password-stdin
+                        docker build -f Dockerfile.k8s -t "${IMAGE}" -t "${BRANCH_LATEST_IMAGE}" .
+                        docker push "${IMAGE}"
+                        docker push "${BRANCH_LATEST_IMAGE}"
+                        docker logout "${HARBOR_REGISTRY}"
+                    '''
+                }
+            }
+        }
+
+        stage('发布到K8s') {
+            when {
+                expression { params.DEPLOY_MODE == 'auto' }
+            }
+            steps {
+                withCredentials([file(credentialsId: env.KUBECONFIG_CREDENTIALS, variable: 'KUBECONFIG_FILE')]) {
+                    sh label: '', script: '''
+                        set -eux
+                        export KUBECONFIG="${KUBECONFIG_FILE}"
+                        kubectl -n "${K8S_NAMESPACE}" set image deployment/"${DEPLOYMENT_NAME}" "${CONTAINER_NAME}"="${IMAGE}"
+                        kubectl -n "${K8S_NAMESPACE}" rollout status deployment/"${DEPLOYMENT_NAME}" --timeout=180s
+                        kubectl -n "${K8S_NAMESPACE}" get deployment "${DEPLOYMENT_NAME}" -o wide
+                    '''
+                }
+            }
+        }
+
+        stage('手动发版提示') {
+            when {
+                expression { params.DEPLOY_MODE == 'manual' }
+            }
+            steps {
+                echo """
+                镜像已经推送到 Harbor:
+                  ${env.IMAGE}
+
+                建议在 K8s 管理界面中进入对应 namespace(${env.K8S_NAMESPACE}) 的 Deployment:
+                  ${env.DEPLOYMENT_NAME}
+
+                然后手动把容器 ${env.CONTAINER_NAME} 的镜像改为:
+                  ${env.IMAGE}
+                """.stripIndent()
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "发布完成，当前镜像: ${env.IMAGE}"
+        }
+        failure {
+            echo "流水线执行失败，请检查 Maven、Docker、Harbor 登录或 kubectl rollout 日志。"
+        }
+        always {
+            cleanWs(deleteDirs: true, disableDeferredWipeout: true)
+        }
+    }
+}

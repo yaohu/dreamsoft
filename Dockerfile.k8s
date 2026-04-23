@@ -1,0 +1,10 @@
+FROM eclipse-temurin:17-jre
+
+WORKDIR /app
+
+# Build output path may vary by module; adjust if your jar name/path differs.
+COPY hardware-core/target/hardware-service.jar /app/hardware-service.jar
+
+EXPOSE 8080
+
+ENTRYPOINT ["java", "-jar", "/app/hardware-service.jar"]
